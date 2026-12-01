@@ -362,7 +362,6 @@ var (
 
 var testDataClient = fake.NewClientBuilder().
 	WithLists(partitionList, nodeList, jobList).
-	WithObjects(stats).
 	Build()
 
 var testFailClient = fake.NewClientBuilder().
