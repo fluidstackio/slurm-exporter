@@ -70,7 +70,7 @@ func main() {
 	}
 
 	collectors := []prometheus.Collector{
-		collector.NewSchedulerCollector(slurmClient),
+		collector.NewSchedulerCollector(slurmClient, flags.CacheFreq),
 		collector.NewNodeCollector(slurmClient),
 		collector.NewJobCollector(slurmClient),
 		collector.NewPartitionCollector(slurmClient),

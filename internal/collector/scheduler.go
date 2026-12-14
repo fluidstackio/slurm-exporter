@@ -5,17 +5,31 @@ package collector
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	api "github.com/SlinkyProject/slurm-client/api/v0041"
 	"github.com/SlinkyProject/slurm-client/pkg/client"
-	"github.com/SlinkyProject/slurm-client/pkg/types"
 )
 
+// NewSchedulerCollector polls diag every cacheFreq in the background, so a
+// scrape never waits on slurmrestd.
+func NewSchedulerCollector(slurmClient client.Client, cacheFreq time.Duration) prometheus.Collector {
+	c := newSchedulerCollector(slurmClient)
+	go c.poll(cacheFreq)
+	return c
+}
+
 // Ref: https://prometheus.io/docs/practices/naming/#metric-names
-func NewSchedulerCollector(slurmClient client.Client) prometheus.Collector {
+func newSchedulerCollector(slurmClient client.Client) *schedulerCollector {
 	return &schedulerCollector{
 		slurmClient: slurmClient,
 
@@ -85,6 +99,7 @@ func NewSchedulerCollector(slurmClient client.Client) prometheus.Collector {
 		},
 		ServerThreadCount: prometheus.NewDesc("slurm_scheduler_thread_total", "Number of current active slurmctld threads", nil, nil),
 		DbdAgentQueueSize: prometheus.NewDesc("slurm_scheduler_dbdagentqueue_total", "Number of messages for SlurmDBD that are queued", nil, nil),
+		DecodeError:       prometheus.NewDesc("slurm_scheduler_decode_error_bool", "Some fields of the last diag response could not be decoded", nil, nil),
 	}
 }
 
@@ -97,6 +112,12 @@ type schedulerCollector struct {
 	agentStats
 	ServerThreadCount *prometheus.Desc
 	DbdAgentQueueSize *prometheus.Desc
+	DecodeError       *prometheus.Desc
+
+	// Result of the last diag poll.
+	mu      sync.Mutex
+	metrics *SchedulerMetrics
+	err     error
 }
 
 type schedulerStats struct {
@@ -177,9 +198,14 @@ func (c *schedulerCollector) Collect(ch chan<- prometheus.Metric) {
 
 	logger.V(1).Info("collecting metrics")
 
-	metrics, err := c.getSchedulerMetrics(ctx)
+	c.mu.Lock()
+	metrics, err := c.metrics, c.err
+	c.mu.Unlock()
 	if err != nil {
 		logger.Error(err, "failed to collect scheduler metrics")
+		return
+	}
+	if metrics == nil {
 		return
 	}
 
@@ -250,27 +276,72 @@ func (c *schedulerCollector) Collect(ch chan<- prometheus.Metric) {
 	// Other
 	ch <- prometheus.MustNewConstMetric(c.ServerThreadCount, prometheus.GaugeValue, float64(metrics.ServerThreadCount))
 	ch <- prometheus.MustNewConstMetric(c.DbdAgentQueueSize, prometheus.GaugeValue, float64(metrics.DbdAgentQueueSize))
+	if metrics.DecodeError {
+		ch <- prometheus.MustNewConstMetric(c.DecodeError, prometheus.GaugeValue, 1)
+	} else {
+		ch <- prometheus.MustNewConstMetric(c.DecodeError, prometheus.GaugeValue, 0)
+	}
+}
+
+// poll refreshes the scheduler stats every cacheFreq.
+func (c *schedulerCollector) poll(cacheFreq time.Duration) {
+	ticker := time.NewTicker(cacheFreq)
+	defer ticker.Stop()
+	for {
+		c.refresh()
+		<-ticker.C
+	}
+}
+
+func (c *schedulerCollector) refresh() {
+	metrics, err := c.getSchedulerMetrics(context.Background())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.metrics, c.err = metrics, err
 }
 
 func (c *schedulerCollector) getSchedulerMetrics(ctx context.Context) (*SchedulerMetrics, error) {
-	statsList := &types.V0041StatsList{}
-	if err := c.slurmClient.List(ctx, statsList); err != nil {
+	// Like slurm-client, so a server URL with a path keeps it.
+	server := c.slurmClient.GetServer()
+	if !strings.HasSuffix(server, "/") {
+		server += "/"
+	}
+	req, err := api.NewSlurmV0041GetDiagRequest(server)
+	if err != nil {
 		return nil, err
 	}
-	metrics := calculateSchedulerMetrics(statsList)
+	req.Header.Set("X-SLURM-USER-TOKEN", c.slurmClient.GetToken())
+	res, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	diag := &diagResponse{}
+	decodeErr := json.NewDecoder(res.Body).Decode(diag)
+	if res.StatusCode != http.StatusOK {
+		msgs := []string{res.Status}
+		for _, e := range diag.Errors {
+			msgs = append(msgs, e.Error)
+		}
+		return nil, errors.New(strings.Join(msgs, ": "))
+	}
+	// On a type error encoding/json still decodes the other fields; the bad
+	// one reads as 0.
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(decodeErr, &typeErr) {
+		log.FromContext(ctx).WithName("SchedulerCollector").Error(decodeErr, "some diag fields could not be decoded")
+	} else if decodeErr != nil {
+		return nil, decodeErr
+	}
+
+	metrics := &SchedulerMetrics{DecodeError: typeErr != nil}
+	calculateSchedulerStats(metrics, diag.Statistics)
 	return metrics, nil
 }
 
-func calculateSchedulerMetrics(statsList *types.V0041StatsList) *SchedulerMetrics {
-	metrics := &SchedulerMetrics{}
-	// NOTE: 0 <= len(statsList.Items) <= 1
-	for _, stats := range statsList.Items {
-		calculateSchedulerStats(metrics, stats)
-	}
-	return metrics
-}
-
-func calculateSchedulerStats(metrics *SchedulerMetrics, stats types.V0041Stats) {
+func calculateSchedulerStats(metrics *SchedulerMetrics, stats diagStats) {
 	metrics.ScheduleCycleDepth = ptr.Deref(stats.ScheduleCycleDepth, 0)
 	metrics.ScheduleCycleLast = ptr.Deref(stats.ScheduleCycleLast, 0)
 	metrics.ScheduleCycleMax = ptr.Deref(stats.ScheduleCycleMax, 0)
@@ -345,73 +416,153 @@ func calculateSchedulerStats(metrics *SchedulerMetrics, stats types.V0041Stats) 
 }
 
 type SchedulerMetrics struct {
-	ScheduleCycleDepth     int32
-	ScheduleCycleLast      int32
-	ScheduleCycleMax       int32
+	ScheduleCycleDepth     int64
+	ScheduleCycleLast      int64
+	ScheduleCycleMax       int64
 	ScheduleCycleMean      int64
 	ScheduleCycleMeanDepth int64
 	ScheduleCyclePerMinute int64
-	ScheduleCycleSum       int32
-	ScheduleCycleTotal     int32
-	ScheduleQueueLength    int32
+	ScheduleCycleSum       int64
+	ScheduleCycleTotal     int64
+	ScheduleQueueLength    int64
 	ScheduleExit           ScheduleExitFields
 
 	BfActive             bool
-	BfBackfilledHetJobs  int32
-	BfBackfilledJobs     int32
-	BfCycleCounter       int32
-	BfCycleLast          int32
-	BfCycleMax           int32
+	BfBackfilledHetJobs  int64
+	BfBackfilledJobs     int64
+	BfCycleCounter       int64
+	BfCycleLast          int64
+	BfCycleMax           int64
 	BfCycleMean          int64
 	BfCycleSum           int64
 	BfDepthMean          int64
 	BfDepthMeanTry       int64
-	BfDepthSum           int32
-	BfDepthTrySum        int32
-	BfLastBackfilledJobs int32
-	BfLastDepth          int32
-	BfLastDepthTry       int32
-	BfQueueLen           int32
+	BfDepthSum           int64
+	BfDepthTrySum        int64
+	BfLastBackfilledJobs int64
+	BfLastDepth          int64
+	BfLastDepthTry       int64
+	BfQueueLen           int64
 	BfQueueLenMean       int64
-	BfQueueLenSum        int32
-	BfTableSize          int32
+	BfQueueLenSum        int64
+	BfTableSize          int64
 	BfTableSizeMean      int64
-	BfTableSizeSum       int32
+	BfTableSizeSum       int64
 	BfWhenLastCycle      uint64
 	BfExit               BfExitFields
 
 	JobStatesTs   uint64
-	JobsCanceled  int32
-	JobsCompleted int32
-	JobsFailed    int32
-	JobsPending   int32
-	JobsRunning   int32
-	JobsStarted   int32
-	JobsSubmitted int32
+	JobsCanceled  int64
+	JobsCompleted int64
+	JobsFailed    int64
+	JobsPending   int64
+	JobsRunning   int64
+	JobsStarted   int64
+	JobsSubmitted int64
 
-	AgentCount       int32
-	AgentQueueSize   int32
-	AgentThreadCount int32
+	AgentCount       int64
+	AgentQueueSize   int64
+	AgentThreadCount int64
 
-	ServerThreadCount int32
+	ServerThreadCount int64
 
-	DbdAgentQueueSize int32
+	DbdAgentQueueSize int64
+
+	DecodeError bool
 }
 
 type ScheduleExitFields struct {
-	DefaultQueueDepth int32
-	EndJobQueue       int32
-	Licenses          int32
-	MaxJobStart       int32
-	MaxRpcCnt         int32
-	MaxSchedTime      int32
+	DefaultQueueDepth int64
+	EndJobQueue       int64
+	Licenses          int64
+	MaxJobStart       int64
+	MaxRpcCnt         int64
+	MaxSchedTime      int64
 }
 
 type BfExitFields struct {
-	BfMaxJobStart   int32
-	BfMaxJobTest    int32
-	BfMaxTime       int32
-	BfNodeSpaceSize int32
-	EndJobQueue     int32
-	StateChanged    int32
+	BfMaxJobStart   int64
+	BfMaxJobTest    int64
+	BfMaxTime       int64
+	BfNodeSpaceSize int64
+	EndJobQueue     int64
+	StateChanged    int64
+}
+
+// diagResponse is the part of the v0.0.41 diag response the exporter reads.
+type diagResponse struct {
+	Errors []struct {
+		Error string `json:"error"`
+	} `json:"errors"`
+	Statistics diagStats `json:"statistics"`
+}
+
+// diagStats holds the api.V0041StatsMsg fields the exporter reads, as int64.
+// slurm-client's v0.0.41 types say int32, but Slurm sends uint32 (uint64 for
+// schedule_cycle_sum from 25.11).
+type diagStats struct {
+	AgentCount             *int64                      `json:"agent_count"`
+	AgentQueueSize         *int64                      `json:"agent_queue_size"`
+	AgentThreadCount       *int64                      `json:"agent_thread_count"`
+	BfActive               *bool                       `json:"bf_active"`
+	BfBackfilledHetJobs    *int64                      `json:"bf_backfilled_het_jobs"`
+	BfBackfilledJobs       *int64                      `json:"bf_backfilled_jobs"`
+	BfCycleCounter         *int64                      `json:"bf_cycle_counter"`
+	BfCycleLast            *int64                      `json:"bf_cycle_last"`
+	BfCycleMax             *int64                      `json:"bf_cycle_max"`
+	BfCycleMean            *int64                      `json:"bf_cycle_mean"`
+	BfCycleSum             *int64                      `json:"bf_cycle_sum"`
+	BfDepthMean            *int64                      `json:"bf_depth_mean"`
+	BfDepthMeanTry         *int64                      `json:"bf_depth_mean_try"`
+	BfDepthSum             *int64                      `json:"bf_depth_sum"`
+	BfDepthTrySum          *int64                      `json:"bf_depth_try_sum"`
+	BfExit                 *diagBfExit                 `json:"bf_exit"`
+	BfLastBackfilledJobs   *int64                      `json:"bf_last_backfilled_jobs"`
+	BfLastDepth            *int64                      `json:"bf_last_depth"`
+	BfLastDepthTry         *int64                      `json:"bf_last_depth_try"`
+	BfQueueLen             *int64                      `json:"bf_queue_len"`
+	BfQueueLenMean         *int64                      `json:"bf_queue_len_mean"`
+	BfQueueLenSum          *int64                      `json:"bf_queue_len_sum"`
+	BfTableSize            *int64                      `json:"bf_table_size"`
+	BfTableSizeMean        *int64                      `json:"bf_table_size_mean"`
+	BfTableSizeSum         *int64                      `json:"bf_table_size_sum"`
+	BfWhenLastCycle        *api.V0041Uint64NoValStruct `json:"bf_when_last_cycle"`
+	DbdAgentQueueSize      *int64                      `json:"dbd_agent_queue_size"`
+	JobStatesTs            *api.V0041Uint64NoValStruct `json:"job_states_ts"`
+	JobsCanceled           *int64                      `json:"jobs_canceled"`
+	JobsCompleted          *int64                      `json:"jobs_completed"`
+	JobsFailed             *int64                      `json:"jobs_failed"`
+	JobsPending            *int64                      `json:"jobs_pending"`
+	JobsRunning            *int64                      `json:"jobs_running"`
+	JobsStarted            *int64                      `json:"jobs_started"`
+	JobsSubmitted          *int64                      `json:"jobs_submitted"`
+	ScheduleCycleDepth     *int64                      `json:"schedule_cycle_depth"`
+	ScheduleCycleLast      *int64                      `json:"schedule_cycle_last"`
+	ScheduleCycleMax       *int64                      `json:"schedule_cycle_max"`
+	ScheduleCycleMean      *int64                      `json:"schedule_cycle_mean"`
+	ScheduleCycleMeanDepth *int64                      `json:"schedule_cycle_mean_depth"`
+	ScheduleCyclePerMinute *int64                      `json:"schedule_cycle_per_minute"`
+	ScheduleCycleSum       *int64                      `json:"schedule_cycle_sum"`
+	ScheduleCycleTotal     *int64                      `json:"schedule_cycle_total"`
+	ScheduleExit           *diagScheduleExit           `json:"schedule_exit"`
+	ScheduleQueueLength    *int64                      `json:"schedule_queue_length"`
+	ServerThreadCount      *int64                      `json:"server_thread_count"`
+}
+
+type diagScheduleExit struct {
+	DefaultQueueDepth *int64 `json:"default_queue_depth"`
+	EndJobQueue       *int64 `json:"end_job_queue"`
+	Licenses          *int64 `json:"licenses"`
+	MaxJobStart       *int64 `json:"max_job_start"`
+	MaxRpcCnt         *int64 `json:"max_rpc_cnt"`
+	MaxSchedTime      *int64 `json:"max_sched_time"`
+}
+
+type diagBfExit struct {
+	BfMaxJobStart   *int64 `json:"bf_max_job_start"`
+	BfMaxJobTest    *int64 `json:"bf_max_job_test"`
+	BfMaxTime       *int64 `json:"bf_max_time"`
+	BfNodeSpaceSize *int64 `json:"bf_node_space_size"`
+	EndJobQueue     *int64 `json:"end_job_queue"`
+	StateChanged    *int64 `json:"state_changed"`
 }
